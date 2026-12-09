@@ -38,7 +38,8 @@ body：
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | id | long/string | 是 | 工单 ID |
-| status | int | 是 | 本页面成功推进到 8；已经完成的工单保留原状态，不倒退 |
+| status | int | 是 | 页面提交 8（报价成功，工单状态显示为待承保）；旧客户端的 10 仍映射为 8 |
+| withdrawCurrentStage | boolean | 否 | 默认 false；已完成时仅保存报价资料。true 表示同时撤回至报价成功 |
 | quotationRemark | string(500) | 否 | 报价反馈，允许空串清空 |
 | workorderFileList | array | 是 | 当前报价附件完整列表，最多一个，类型仅 quotation |
 
@@ -67,7 +68,7 @@ body：
 - `upstreamComputeType/downstreamComputeType:int`：0/1，沿用原计算规则。
 - 每个方向分别有 Commercial、Compulsory、VehicleAndVesselTax、NonMotor 四类的 `Percentage` 与 `Amount` 字段，例如 `upstreamCommercialPercentage`、`upstreamCommercialAmount`。每个维度提交一种：金额模式清空比例，比例模式清空旧金额并重算。两者都填时拒绝；都为空表示未配置，不强制新增费用。
 - 比例最多两位小数，沿用 DECIMAL(8,2) 范围。计算方式 1：基数×比例÷106；方式 0：基数×比例÷100；金额最终四舍五入到分，保留原公式。
-- 客户端的 status、finishTime、合计、应付及 requiredPayAmount 不作为此入口的更新依据；首次完成时间由服务端生成，编辑已完成工单保持原完成时间。
+- 客户端的 status、finishTime、合计、应付及 requiredPayAmount 不作为此入口的更新依据。首次或重新完成时由服务端生成完成时间，编辑已完成工单保持原完成时间。已统计工单仅在上游收入或下游成本有变化时同步更新差额，统计标记保持为 1。
 
 成功返回统一响应。不存在列表/分页/排序参数，不新增导入导出或删除端点。
 
@@ -80,6 +81,13 @@ body：
 ## PUT /workorder/noCascade
 
 原失败反馈与支付确认入口保留，改为写主表。仅允许对应状态的失败原因或支付确认字段；不允许经此入口绕过保单校验改写保单与政策。报价失败为 3，核保失败为 5，支付失败为 7，支付确认为 8，承保失败为 9；状态与既有流程对应。
+
+工单详情以 `{ "id": "103", "status": 9, "acceptInsuranceFailedRemark": "保司拒保" }` 提交承保失败。工单 ID、目标状态必填，失败原因选填，最多 500 字。所有报价、核保、支付、承保反馈及失败备注允许为空或纯空白，空字符串可清空原备注。任一已接单阶段均可提交。离开已完成时清空完成时间，若此前已经计入统计，在同一事务内撤销贡献并清除统计标记。保单和政策资料保留。权限与统一错误响应沿用公共约定。
+
+报价撤回及失败反馈成功响应示例（mock 与后台一致）：
+```json
+{"code":200,"msg":"反馈成功","data":null}
+```
 
 ## Mock 与联调
 

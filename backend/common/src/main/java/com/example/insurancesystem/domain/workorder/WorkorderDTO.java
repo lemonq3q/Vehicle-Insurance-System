@@ -207,6 +207,8 @@ public class WorkorderDTO {
     private String handleUserUsername;
 
     private Integer status;
+    /** 报价提交时显式撤回已完成状态；省略时只保存报价资料。 */
+    private Boolean withdrawCurrentStage;
 
     private Integer commercialRenewalStatus;
     private Integer commercialRenewalCycle;

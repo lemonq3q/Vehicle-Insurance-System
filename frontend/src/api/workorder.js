@@ -122,6 +122,7 @@ export function updateQuotation(data) {
 
  */
 export function updateNoCascade(data) {
+  if (process.env.VUE_APP_WORKORDER_POLICY_MOCK === 'true') return workorderPolicyMockRequest('noCascade', data);
   let url = `${rootUrl}/noCascade`;
   return axios.put(url, data);
 }

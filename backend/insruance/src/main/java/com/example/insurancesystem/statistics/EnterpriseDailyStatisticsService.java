@@ -1,6 +1,5 @@
 package com.example.insurancesystem.statistics;
 
-import com.example.insurancesystem.statistics.UsageMetricRecorder;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.Timestamp;
@@ -14,6 +13,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -39,13 +39,13 @@ public class EnterpriseDailyStatisticsService {
 
     private final JdbcTemplate jdbcTemplate;
     private final UsageMetricRecorder metricRecorder;
-    private final DailyProfitCalculator profitCalculator;
+    private final SettledWorkorderProfitCalculator profitCalculator;
 
     /**
      * 注入统计数据源、实时计数器和可替换的盈利计算器，明确日终任务只负责流程编排。
      */
     public EnterpriseDailyStatisticsService(JdbcTemplate jdbcTemplate, UsageMetricRecorder metricRecorder,
-            DailyProfitCalculator profitCalculator) {
+            SettledWorkorderProfitCalculator profitCalculator) {
         this.jdbcTemplate = jdbcTemplate;
         this.metricRecorder = metricRecorder;
         this.profitCalculator = profitCalculator;
@@ -57,11 +57,13 @@ public class EnterpriseDailyStatisticsService {
      *
      * @param date 已结束的北京时间自然日
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void finalizeDay(LocalDate date) {
         Map<Long, Long> apiCounts = metricRecorder.readApiCounts(date);
         Map<Long, Long> ocrCounts = metricRecorder.readOcrCounts(date);
         Map<Long, Long> customerCounts = queryCustomerCounts(date);
+        repairMissedDays(date);
+        lockAndMarkCompleted(date, null);
         Map<Long, ProfitSummary> profits = profitCalculator.calculate(date);
 
         Set<Long> enterpriseIds = new HashSet<>();
@@ -98,6 +100,47 @@ public class EnterpriseDailyStatisticsService {
                 metricRecorder.retainArchivedDay(date);
             }
         });
+    }
+
+    /**
+     * 补算早于本次终算日期、仍有漏计工单的企业日。批量上限约束单次维护的事务规模；
+     * 下次维护从仍未标记的最早日期继续。仅覆盖经营指标，保留已归档的访问和新增客户数据。
+     */
+    private void repairMissedDays(LocalDate targetDate) {
+        var pendingDays = jdbcTemplate.query(
+                "SELECT enterprise_id, DATE(finish_time) business_day FROM biz_workorder "
+                        + "WHERE status=10 AND deleted=0 AND statistics_included=0 AND finish_time<? "
+                        + "GROUP BY enterprise_id, DATE(finish_time) ORDER BY business_day, enterprise_id LIMIT 100",
+                (row, index) -> Map.entry(row.getLong("enterprise_id"), row.getDate("business_day").toLocalDate()),
+                Timestamp.valueOf(targetDate.atStartOfDay()));
+        for (var pendingDay : pendingDays) {
+            long enterprise = pendingDay.getKey();
+            LocalDate date = pendingDay.getValue();
+            lockAndMarkCompleted(date, enterprise);
+            ProfitSummary profit = profitCalculator.calculate(date, enterprise)
+                    .getOrDefault(enterprise, new ProfitSummary(0L, BigDecimal.ZERO, BigDecimal.ZERO));
+            jdbcTemplate.update("INSERT INTO monitor_enterprise_daily_usage "
+                            + "(stat_date,enterprise_id,processed_workorder_count,upstream_income,downstream_cost,"
+                            + "profit_amount,is_finalized,calculated_at) VALUES(?,?,?,?,?,?,1,NOW()) "
+                            + "ON DUPLICATE KEY UPDATE processed_workorder_count=VALUES(processed_workorder_count),"
+                            + "upstream_income=VALUES(upstream_income),downstream_cost=VALUES(downstream_cost),"
+                            + "profit_amount=VALUES(profit_amount),calculated_at=NOW()",
+                    Date.valueOf(date), enterprise, profit.getProcessedWorkorderCount(),
+                    profit.getUpstreamIncome(), profit.getDownstreamCost(), profit.getProfitAmount());
+        }
+    }
+
+    /**
+     * 先锁定当天全部有效已完成工单，再计算金额和写入统计。已计入的工单也必须锁定，
+     * 使用户修改与重算串行。聚合只读取已标记工单，执行期间新插入的未标记记录留待补算。
+     */
+    private void lockAndMarkCompleted(LocalDate date, Long enterprise) {
+        String sql = "UPDATE biz_workorder SET statistics_included=1, updated_at=updated_at "
+                + "WHERE deleted=0 AND status=10 AND finish_time>=? AND finish_time<?";
+        Timestamp start = Timestamp.valueOf(date.atStartOfDay());
+        Timestamp end = Timestamp.valueOf(date.plusDays(1).atStartOfDay());
+        if (enterprise == null) jdbcTemplate.update(sql, start, end);
+        else jdbcTemplate.update(sql + " AND enterprise_id=?", start, end, enterprise);
     }
 
     /**

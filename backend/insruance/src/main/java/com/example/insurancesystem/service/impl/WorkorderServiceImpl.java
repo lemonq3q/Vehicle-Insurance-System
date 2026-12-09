@@ -14,6 +14,7 @@ import com.example.insurancesystem.mapper.*;
 import com.example.insurancesystem.service.InsuranceService;
 import com.example.insurancesystem.service.WorkorderPolicyValidator;
 import com.example.insurancesystem.service.WorkorderService;
+import com.example.insurancesystem.statistics.WorkorderStatisticsContribution;
 import com.example.insurancesystem.security.EnterpriseContextHolder;
 import com.example.insurancesystem.utils.OSSUtil;
 import com.example.insurancesystem.utils.SystemCommonUtil;
@@ -23,6 +24,7 @@ import org.apache.commons.collections4.map.HashedMap;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 
 import java.util.Arrays;
 import java.util.List;
@@ -69,6 +71,9 @@ public class WorkorderServiceImpl implements WorkorderService {
 
     @Autowired
     private WorkorderAggregateMapper workorderAggregateMapper;
+
+    @Autowired
+    private WorkorderStatisticsContribution statisticsContribution;
 
     @Autowired
     private OSSUtil ossUtil;
@@ -468,8 +473,8 @@ public class WorkorderServiceImpl implements WorkorderService {
     /**
      * 接单、派单和续保重新分配共用入口。处理人必须是当前企业中启用的系统成员，
      * 不再依赖商户人员；已有历史记录仅在本次明确重新分配时更新。
-     * 参数中的工单ID、处理人ID必填，处理机构和流程状态可选；跨企业或停用引用拒绝保存。
-     * 更新条件再次限定企业和未删除工单，保留原录入人及未提交的机构、流程状态。
+     * 工单和处理人必填，处理机构可选。只在首次接单时推进到待报价，重新分配不采用
+     * 客户端列表中的旧状态，避免覆盖并发承保提交和绕过统计维护。
      */
     @Override
     public ResponseResult acceptWorkorder(WorkorderDTO params) {
@@ -489,13 +494,15 @@ public class WorkorderServiceImpl implements WorkorderService {
                     .eq(Merchant::getEnterpriseId, enterpriseId).eq(Merchant::getIsDelete, 0));
             if (merchant == null) throw new BusinessException(400, "处理机构不属于当前企业或已失效");
         }
+        Workorder current = workorderAggregateMapper.lockWorkorder(params.getId(), enterpriseId);
+        if (current == null) throw new BusinessException(404, "工单不存在或不属于当前企业");
         LambdaUpdateWrapper<Workorder> update = new LambdaUpdateWrapper<Workorder>()
                 .eq(Workorder::getId, params.getId()).eq(Workorder::getEnterpriseId, enterpriseId)
                 .eq(Workorder::getIsDelete, 0)
                 .set(Workorder::getHandleBy, params.getHandleBy())
                 .set(Workorder::getUpdateBy, SystemCommonUtil.getNowUserId())
                 .set(params.getHandleMerchantId() != null, Workorder::getHandleMerchantId, params.getHandleMerchantId())
-                .set(params.getStatus() != null, Workorder::getStatus, params.getStatus());
+                .set(Integer.valueOf(1).equals(current.getStatus()), Workorder::getStatus, 2);
         int changed = workorderMapper.update(null, update);
         if (changed == 0) throw new BusinessException(404, "工单不存在或不属于当前企业");
         return new ResponseResult(200, "更新成功");
@@ -504,11 +511,12 @@ public class WorkorderServiceImpl implements WorkorderService {
 
     /**
      * 报价入口仅保存报价附件、反馈和服务器报价时间，不接收保单、保费和政策字段。
-     * 工单行锁保护阶段推进；编辑较早阶段时保持已有后续状态，不清空承保资料。
+     * 工单行锁保护阶段推进；已完成工单仅在显式撤回时离开承保阶段，保留保单资料。
      * @param params 报价完整附件列表和反馈；原页面成功目标状态为 8。
      * @return 统一成功响应，权限/文件或状态校验失败时事务整体回滚。
      */
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ResponseResult updateQuotation(WorkorderDTO params) {
         Workorder current = requireStageWorkorder(params);
         if (params.getStatus() == null || !List.of(4, 6, 8, 10).contains(params.getStatus()))
@@ -520,7 +528,10 @@ public class WorkorderServiceImpl implements WorkorderService {
         update.setUpdateBy(SystemCommonUtil.getNowUserId());
         update.setQuotationRemark(WorkorderPolicyValidator.text(params.getQuotationRemark(), 500, false));
         update.setQuotationTime(System.currentTimeMillis() / 1000);
-        update.setStatus(Math.max(current.getStatus(), params.getStatus() == 10 ? 8 : params.getStatus()));
+        int target = params.getStatus() == 10 ? 8 : params.getStatus();
+        update.setStatus(current.getStatus() == 10 && !Boolean.TRUE.equals(params.getWithdrawCurrentStage())
+                ? 10 : target);
+        withdrawCompletion(current, update);
         workorderAggregateMapper.updateMainStage(update);
         saveQuote(update);
         updateFile(params, List.of("quotation"));
@@ -528,32 +539,31 @@ public class WorkorderServiceImpl implements WorkorderService {
     }
 
     /**
-     * 原失败反馈和支付确认仍使用轻量接口，按状态白名单构建更新，避免越过承保校验。
+     * 原失败反馈和支付确认仍使用轻量接口。允许跨阶段提交，但目标不能绕过承保校验。
      * 支付确认的原金额独立保存，不能写入保单应付派生字段或更改保单和政策。
      * @param params 工单 ID、目标状态与该阶段资料。
      * @return 成功响应，非法状态或字段长度/金额失败返回业务异常并回滚。
      */
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ResponseResult updateNoCascade(WorkorderDTO params) {
         Workorder current = requireStageWorkorder(params);
         if (params.getRemindStatus() != null || params.getStatus() == null)
             throw new BusinessException(400, "请使用对应业务入口");
         int status = params.getStatus();
-        Set<Integer> allowed = switch (status) {
-            case 3 -> Set.of(2, 3);
-            case 5 -> Set.of(4, 5);
-            case 7, 8 -> Set.of(6, 7);
-            case 9 -> Set.of(8, 9);
-            default -> Set.of();
-        };
-        if (!allowed.contains(current.getStatus())) throw new BusinessException(400, "工单状态已变化，请刷新后重试");
+        if (!Set.of(3, 5, 7, 8, 9).contains(status))
+            throw new BusinessException(400, "工单目标状态不正确");
         Workorder update = new Workorder();
         update.setId(current.getId()); update.setEnterpriseId(current.getEnterpriseId());
         update.setUpdateBy(SystemCommonUtil.getNowUserId()); update.setStatus(status);
-        if (status == 3) update.setQuotationFailedRemark(WorkorderPolicyValidator.text(params.getQuotationFailedRemark(), 500, true));
-        if (status == 5) update.setUnderwritingFailedRemark(WorkorderPolicyValidator.text(params.getUnderwritingFailedRemark(), 500, true));
-        if (status == 7) update.setPayFailedRemark(WorkorderPolicyValidator.text(params.getPayFailedRemark(), 500, true));
-        if (status == 9) update.setAcceptInsuranceFailedRemark(WorkorderPolicyValidator.text(params.getAcceptInsuranceFailedRemark(), 500, true));
+        /*
+         * 失败反馈的原因由用户选填，空白文本规范为空字符串，允许清除之前填写的原因；
+         * 沿用数据库 500 字上限，状态转换不依赖是否填写备注。
+         */
+        if (status == 3) update.setQuotationFailedRemark(WorkorderPolicyValidator.text(params.getQuotationFailedRemark(), 500, false));
+        if (status == 5) update.setUnderwritingFailedRemark(WorkorderPolicyValidator.text(params.getUnderwritingFailedRemark(), 500, false));
+        if (status == 7) update.setPayFailedRemark(WorkorderPolicyValidator.text(params.getPayFailedRemark(), 500, false));
+        if (status == 9) update.setAcceptInsuranceFailedRemark(WorkorderPolicyValidator.text(params.getAcceptInsuranceFailedRemark(), 500, false));
         if (status == 8) {
             WorkorderPolicyValidator.money(params.getRequiredPayAmount(), true, new java.math.BigDecimal("9999999999.99"));
             update.setRequiredPayAmount(params.getRequiredPayAmount());
@@ -563,6 +573,7 @@ public class WorkorderServiceImpl implements WorkorderService {
             update.setPayBankCardNum(WorkorderPolicyValidator.text(params.getPayBankCardNum(), 100, false));
             update.setPayRemark(WorkorderPolicyValidator.text(params.getPayRemark(), 500, false));
         }
+        withdrawCompletion(current, update);
         workorderAggregateMapper.updateMainStage(update);
         if (status == 3) saveQuote(update);
         return new ResponseResult(200, "反馈成功");
@@ -578,6 +589,7 @@ public class WorkorderServiceImpl implements WorkorderService {
      * @return 成功响应；失败不推进状态、不替换文件，已完成单编辑不重置完成日期。
      */
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ResponseResult acceptInsurance(WorkorderDTO params) {
         Workorder current = requireStageWorkorder(params);
         if (current.getStatus() > 10) throw new BusinessException(400, "工单状态异常，请刷新后重试");
@@ -595,13 +607,32 @@ public class WorkorderServiceImpl implements WorkorderService {
         Workorder update = WorkorderPolicyValidator.normalize(params);
         update.setEnterpriseId(current.getEnterpriseId()); update.setUpdateBy(SystemCommonUtil.getNowUserId());
         update.setStatus(10);
-        update.setFinishTime(current.getFinishTime() == null ? System.currentTimeMillis() / 1000 : current.getFinishTime());
+        boolean alreadyCompleted = current.getStatus() == 10 && current.getFinishTime() != null;
+        update.setFinishTime(alreadyCompleted ? current.getFinishTime() : System.currentTimeMillis() / 1000);
+        if (!alreadyCompleted) update.setStatisticsIncluded(0);
+        var previous = Integer.valueOf(1).equals(current.getStatisticsIncluded())
+                ? statisticsContribution.read(current) : null;
         workorderAggregateMapper.replacePolicies(update);
         if (workorderAggregateMapper.countQuote(update) == 0) workorderAggregateMapper.insertQuote(update);
         workorderAggregateMapper.replaceFinancials(update);
+        if (previous != null) {
+            statisticsContribution.adjust(current, 0, statisticsContribution.read(current).minus(previous));
+        }
         workorderAggregateMapper.updateMainStage(update);
         updateFile(params, fileTypes);
         return new ResponseResult(200, "反馈成功");
+    }
+
+    /**
+     * 离开承保完成时，以已锁定的原工单确定统计归属。已计入才扣减，随后由阶段更新
+     * 一并清空完成日期和标记。金额或统计更新失败会回滚整个状态提交。
+     */
+    private void withdrawCompletion(Workorder current, Workorder update) {
+        if (current.getStatus() != 10 || update.getStatus() == 10) return;
+        if (Integer.valueOf(1).equals(current.getStatisticsIncluded())) {
+            statisticsContribution.adjust(current, -1, statisticsContribution.read(current).negate());
+        }
+        update.setStatisticsIncluded(0);
     }
 
     /**

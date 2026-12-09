@@ -3,7 +3,7 @@
 <mapper namespace="com.example.insurancesystem.mapper.WorkorderAggregateMapper">
     <!-- 工单锁串行化同一工单的阶段写入，租户条件显式限制，重复提交不会补建重复金额行。 -->
     <select id="lockWorkorder" resultType="com.example.insurancesystem.domain.workorder.Workorder">
-        SELECT id, enterprise_id, handle_by, status, UNIX_TIMESTAMP(finish_time) AS finish_time
+        SELECT id, enterprise_id, handle_by, status, statistics_included, UNIX_TIMESTAMP(finish_time) AS finish_time
         FROM biz_workorder WHERE id=#{id} AND enterprise_id=#{enterpriseId} AND deleted=0 FOR UPDATE
     </select>
     <select id="countQuote" resultType="int">
@@ -113,6 +113,8 @@
             <if test="acceptInsuranceFailedRemark != null">accept_insurance_failed_remark=#{acceptInsuranceFailedRemark},</if>
             <if test="underwritingTime != null">underwriting_time=FROM_UNIXTIME(#{underwritingTime}),</if>
             <if test="finishTime != null">finish_time=FROM_UNIXTIME(#{finishTime}),</if>
+            <if test="statisticsIncluded != null">statistics_included=#{statisticsIncluded},</if>
+            <if test="statisticsIncluded == 0 and status != 10">finish_time=NULL,</if>
             <if test="status != null">status=#{status},</if>
             <if test="updateBy != null">updated_by=#{updateBy},</if>
             updated_at=NOW()

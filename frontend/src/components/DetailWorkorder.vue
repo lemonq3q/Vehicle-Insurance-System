@@ -715,6 +715,8 @@
       </el-form>
       <div>
         <el-button type="primary" @click="handleSubmit(quotationRef, 'quotation')">提交</el-button>
+        <el-button v-if="Number(oriInfo.status) === 10" type="warning"
+          @click="handleSubmit(quotationRef, 'quotation', true)">撤回当前状态</el-button>
         <el-button @click="handleResetForm('quotation')">重置</el-button>
       </div>
     </div>
@@ -1699,6 +1701,19 @@ const info = reactive({
   }
 });
 
+/**
+ * 详情回填和重置表单时需要补零的费用、比例字段范围。
+ * 用户编辑时允许暂时清空输入，原始详情 oriInfo 保留接口空值。
+ * 险种及金额/比例模式的提交范围继续由 buildPolicyPayload 决定。
+ */
+const zeroDefaultFields = [
+  'commercialAmount', 'compulsoryAmount', 'vehicleAndTaxAmount', 'nonMotorAmount',
+  'nonMotorCoverageAmount', 'requiredPayAmount',
+  ...['upstream', 'downstream'].flatMap(side =>
+    ['Commercial', 'Compulsory', 'VehicleAndVesselTax', 'NonMotor'].flatMap(dimension =>
+      [side + dimension + 'Amount', side + dimension + 'Percentage']))
+];
+
 const insuranceOptions = ref({
   type1: [],
   type2: [],
@@ -2058,6 +2073,14 @@ const buildInfo = () => {
   info.underwritingRemark = oriInfo.value.underwritingRemark;
   info.underwritingFailedRemark = oriInfo.value.underwritingFailedRemark;
   info.requiredPayAmount = oriInfo.value.requiredPayAmount;
+  /*
+   * 接口数据回填完成后为费用与比例空值补零。仅在构建表单时执行，
+   * 后续输入框由用户自由编辑，避免删除旧数字时立即插入零而干扰输入。
+   */
+  for (const field of zeroDefaultFields) {
+    const value = info[field];
+    if (value == null || (typeof value === 'string' && value.trim() === '')) info[field] = 0;
+  }
   info.payName = oriInfo.value.payName;
   info.payIdNum = oriInfo.value.payIdNum;
   info.payBank = oriInfo.value.payBank;
@@ -2393,7 +2416,7 @@ const waitFileUpload = async () => {
  * 校验当前流程表单并等待附件上传，再按操作类型分派到报价、核保、支付、承保成功或失败更新。
  * 承保成功后返回工单列表；任何上传超时都保持原工单状态并提示用户重试。
  */
-const handleSubmit = async (formEl, type) => {
+const handleSubmit = async (formEl, type, withdrawCurrentStage = false) => {
   if (type === 'acceptInsurance') {
     try {
       await waitFileUpload();
@@ -2415,6 +2438,7 @@ const handleSubmit = async (formEl, type) => {
 
       if (type == 'quotation'){
         let data = buildQuotationUpdateFrom(8);
+        data.withdrawCurrentStage = withdrawCurrentStage;
         handleQuotationUpdate(data);
       }
       if (type == 'quotationFailed'){

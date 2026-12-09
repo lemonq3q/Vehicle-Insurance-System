@@ -229,6 +229,8 @@ public class Workorder {
     private Long handleBy;
 
     private Integer status;
+    /** 当前承保贡献是否已计入企业日统计，由承保事务与日维护管理。 */
+    private Integer statisticsIncluded;
 
     private Integer commercialRenewalStatus;
     private Integer commercialRenewalCycle;

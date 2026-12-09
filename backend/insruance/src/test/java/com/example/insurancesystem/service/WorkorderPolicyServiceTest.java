@@ -7,6 +7,8 @@ import com.example.insurancesystem.domain.workorder.*;
 import com.example.insurancesystem.handler.exception.BusinessException;
 import com.example.insurancesystem.mapper.*;
 import com.example.insurancesystem.service.impl.WorkorderServiceImpl;
+import com.example.insurancesystem.statistics.WorkorderStatisticsContribution;
+import com.example.insurancesystem.statistics.WorkorderStatisticsContribution.Amounts;
 import org.junit.jupiter.api.*;
 import org.mockito.ArgumentCaptor;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -27,6 +29,7 @@ class WorkorderPolicyServiceTest {
     private final WorkorderMapper orders = mock(WorkorderMapper.class);
     private final WorkorderFileMapper relations = mock(WorkorderFileMapper.class);
     private final SystemFileMapper files = mock(SystemFileMapper.class);
+    private final WorkorderStatisticsContribution statistics = mock(WorkorderStatisticsContribution.class);
     private final WorkorderServiceImpl service = new WorkorderServiceImpl();
     private Workorder current;
 
@@ -49,6 +52,7 @@ class WorkorderPolicyServiceTest {
         ReflectionTestUtils.setField(service, "workorderMapper", orders);
         ReflectionTestUtils.setField(service, "workorderFileMapper", relations);
         ReflectionTestUtils.setField(service, "systemFileMapper", files);
+        ReflectionTestUtils.setField(service, "statisticsContribution", statistics);
         current = new Workorder(); current.setId(101L); current.setEnterpriseId(9L); current.setHandleBy(7L);
         current.setStatus(10); current.setFinishTime(1793462400L);
         when(aggregate.lockWorkorder(101L, 9L)).thenReturn(current);
@@ -162,6 +166,70 @@ class WorkorderPolicyServiceTest {
         assertNull(update.getNonMotorAmount());
         verify(aggregate).replaceFinancials(update);
         verify(aggregate).updateMainStage(update);
+    }
+
+    /**
+     * 已计入的承保失败撤销原贡献，重新保存失败反馈不会再扣减。
+     */
+    @Test
+    void failureWithdrawsOnlyIncludedContribution() {
+        current.setStatisticsIncluded(1);
+        var original = new Amounts(BigDecimal.TEN, BigDecimal.ONE);
+        when(statistics.read(current)).thenReturn(original);
+        WorkorderDTO request = new WorkorderDTO();
+        request.setId(101L);
+        request.setStatus(9);
+        request.setAcceptInsuranceFailedRemark("保司拒保");
+        service.updateNoCascade(request);
+        var capture = ArgumentCaptor.forClass(Workorder.class);
+        verify(aggregate).updateMainStage(capture.capture());
+        assertEquals(9, capture.getValue().getStatus());
+        assertEquals(0, capture.getValue().getStatisticsIncluded());
+        verify(statistics).adjust(current, -1, original.negate());
+
+        current.setStatus(9);
+        current.setStatisticsIncluded(0);
+        service.updateNoCascade(request);
+        verify(statistics).read(current);
+        verifyNoMoreInteractions(statistics);
+    }
+
+    /**
+     * 同一笔已完成工单的金额改动只调整差额，阶段更新不写统计标记。
+     */
+    @Test
+    void completedEditUpdatesDeltaWithoutResettingMarker() {
+        current.setStatisticsIncluded(1);
+        var before = new Amounts(BigDecimal.ONE, BigDecimal.ZERO);
+        var after = new Amounts(BigDecimal.TEN, BigDecimal.ONE);
+        when(statistics.read(current)).thenReturn(before, after);
+        service.acceptInsurance(WorkorderPolicyValidatorTest.request("COMMERCIAL"));
+        verify(statistics).adjust(current, 0, after.minus(before));
+        var capture = ArgumentCaptor.forClass(Workorder.class);
+        verify(aggregate).updateMainStage(capture.capture());
+        assertEquals(current.getFinishTime(), capture.getValue().getFinishTime());
+        assertNull(capture.getValue().getStatisticsIncluded());
+    }
+
+    /**
+     * 所有失败阶段允许缺省、空字符串及纯空白原因，状态提交不再依赖备注内容。
+     * 缺省保持空值，显式空白规范为空字符串供持久层清除旧原因。
+     */
+    @Test
+    void failureRemarksAreOptionalAcrossStages() {
+        current.setStatus(2);
+        for (int status : List.of(3, 5, 7, 9)) {
+            for (String remark : new String[] { null, "", "   " }) {
+                WorkorderDTO request = new WorkorderDTO();
+                request.setId(101L);
+                request.setStatus(status);
+                request.setQuotationFailedRemark(remark);
+                request.setUnderwritingFailedRemark(remark);
+                request.setPayFailedRemark(remark);
+                request.setAcceptInsuranceFailedRemark(remark);
+                assertEquals(200, service.updateNoCascade(request).getCode());
+            }
+        }
     }
 
     /**

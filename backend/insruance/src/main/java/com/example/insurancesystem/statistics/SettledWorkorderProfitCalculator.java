@@ -12,17 +12,18 @@ import org.springframework.stereotype.Component;
 
 /**
  * 基于已完成承保记录计算企业每日盈利。每张工单分别合并 UPSTREAM 和 DOWNSTREAM 四类已落库费用，
- * 再按企业汇总；只认 finish_time 已落入目标日且主工单有效，费用从合并后的金额表读取的数据。
+ * 再按企业汇总。只计入维护事务已锁定并标记的有效已完成工单。
  */
 @Component
 public class SettledWorkorderProfitCalculator implements DailyProfitCalculator {
     private static final String PROFIT_SQL =
             "SELECT w.enterprise_id,COUNT(DISTINCT w.id) processed_count," +
             "COALESCE(SUM(q.upstream_total),0) upstream_income,COALESCE(SUM(q.downstream_total),0) downstream_cost " +
-            "FROM biz_workorder w LEFT JOIN (SELECT enterprise_id,workorder_id,SUM(COALESCE(upstream_commercial_amount,0)+COALESCE(upstream_compulsory_amount,0)+COALESCE(upstream_vehicle_and_vessel_tax_amount,0)+COALESCE(upstream_non_motor_amount,0)) upstream_total," +
-            "SUM(COALESCE(downstream_commercial_amount,0)+COALESCE(downstream_compulsory_amount,0)+COALESCE(downstream_vehicle_and_vessel_tax_amount,0)+COALESCE(downstream_non_motor_amount,0)) downstream_total FROM biz_workorder_quote WHERE deleted=0 GROUP BY enterprise_id,workorder_id) q " +
+            "FROM biz_workorder w LEFT JOIN (SELECT enterprise_id,workorder_id,SUM(" + WorkorderStatisticsContribution.UPSTREAM + ") upstream_total," +
+            "SUM(" + WorkorderStatisticsContribution.DOWNSTREAM + ") downstream_total FROM biz_workorder_quote WHERE deleted=0 GROUP BY enterprise_id,workorder_id) q " +
             "ON q.workorder_id=w.id AND q.enterprise_id=w.enterprise_id " +
-            "WHERE w.deleted=0 AND w.finish_time>=? AND w.finish_time<? GROUP BY w.enterprise_id";
+            "WHERE w.deleted=0 AND w.status=10 AND w.statistics_included=1 "
+            + "AND w.finish_time>=? AND w.finish_time<? %s GROUP BY w.enterprise_id";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -35,6 +36,13 @@ public class SettledWorkorderProfitCalculator implements DailyProfitCalculator {
 
     @Override
     public Map<Long, ProfitSummary> calculate(LocalDate date) {
+        return calculate(date, null);
+    }
+
+    /**
+     * 汇总已由调用方锁定的目标自然日。补漏传企业 ID，日终统计传空以汇总全部企业。
+     */
+    public Map<Long, ProfitSummary> calculate(LocalDate date, Long enterpriseId) {
         LocalDateTime start = date.atStartOfDay();
         LocalDateTime end = date.plusDays(1).atStartOfDay();
         Map<Long, ProfitSummary> result = new LinkedHashMap<>();
@@ -42,9 +50,10 @@ public class SettledWorkorderProfitCalculator implements DailyProfitCalculator {
                 rows.getLong("processed_count"),
                 rows.getBigDecimal("upstream_income"),
                 rows.getBigDecimal("downstream_cost")));
-        jdbcTemplate.query(PROFIT_SQL, statement -> {
+        jdbcTemplate.query(PROFIT_SQL.formatted(enterpriseId == null ? "" : "AND w.enterprise_id=?"), statement -> {
             statement.setTimestamp(1, Timestamp.valueOf(start));
             statement.setTimestamp(2, Timestamp.valueOf(end));
+            if (enterpriseId != null) statement.setLong(3, enterpriseId);
         }, handler);
         return result;
     }

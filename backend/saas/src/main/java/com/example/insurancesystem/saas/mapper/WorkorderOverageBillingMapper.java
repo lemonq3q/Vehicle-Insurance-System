@@ -49,8 +49,9 @@ public interface WorkorderOverageBillingMapper {
       @Param("cycleDays") int cycleDays);
 
   @Update(
-      // 最终写扣费日时再次校验 NULL 或完整周期，防止预览后并发请求对同一工单重复收费。
-      "<script>UPDATE biz_workorder SET last_overage_billing_date=#{billingDate} "
+      /* 最终写扣费日时再次检查扣费周期，防止并发请求重复扣费。
+       * 显式保留更新时间，避免账务操作被展示为工单跟进。 */
+      "<script>UPDATE biz_workorder SET last_overage_billing_date=#{billingDate}, updated_at=updated_at "
           + "WHERE enterprise_id=#{enterpriseId} AND deleted=0 AND id IN "
           + "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach> "
           + "AND (last_overage_billing_date IS NULL "

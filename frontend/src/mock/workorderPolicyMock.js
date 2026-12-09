@@ -45,8 +45,8 @@ const records = { '101': complete, '102': { ...complete, id: '102', status: 2, w
     vehicleAndTaxAmount: null, workorderFileList: [] } };
 
 /**
- * 模拟详情、报价和承保更新；报价仅改变报价记录，不覆盖保单及政策。
- * @param {string} action detail / quotation / acceptInsurance。
+ * 模拟详情、报价、承保和失败反馈。跨阶段保存保留已有业务资料，离开已完成时清除完成日期。
+ * @param {string} action detail / quotation / acceptInsurance / noCascade。
  * @param {object|string} input 与真实 API 相同的 ID 或请求对象。
  * @returns {Promise<object>} axios 风格的统一业务响应。
  */
@@ -56,11 +56,16 @@ export async function workorderPolicyMockRequest(action, input) {
   if (!record) return { data: { code: 404, msg: '工单不存在', data: null } };
   if (action === 'quotation') {
     record.quotationRemark = input.quotationRemark;
-    record.status = Math.max(record.status, input.status);
+    if (record.status !== 10 || input.withdrawCurrentStage) {
+      record.status = 8;
+      record.finishTime = null;
+    }
     record.workorderFileList = record.workorderFileList.filter(file => file.type !== 'quotation').concat(input.workorderFileList || []);
   }
   if (action === 'acceptInsurance') {
-    Object.assign(record, input, { status: 10 });
+    const finishTime = record.status === 10 && record.finishTime
+      ? record.finishTime : Math.floor(Date.now() / 1000);
+    Object.assign(record, input, { status: 10, finishTime });
     for (const side of ['upstream', 'downstream']) {
       for (const [dimension, base] of [['Commercial', 'commercialAmount'], ['Compulsory', 'compulsoryAmount'],
         ['VehicleAndVesselTax', 'vehicleAndTaxAmount'], ['NonMotor', 'nonMotorAmount']]) {
@@ -70,6 +75,10 @@ export async function workorderPolicyMockRequest(action, input) {
         }
       }
     }
+  }
+  if (action === 'noCascade') {
+    if (input.status !== 9) return { data: { code: 400, msg: '工单目标状态不正确', data: null } };
+    Object.assign(record, { status: 9, finishTime: null, acceptInsuranceFailedRemark: input.acceptInsuranceFailedRemark });
   }
   record.totalPremiumAmount = sumMoney([record.commercialAmount, record.compulsoryAmount, record.nonMotorAmount]) || null;
   record.payableAmount = sumMoney([record.totalPremiumAmount, record.vehicleAndTaxAmount]) || null;
